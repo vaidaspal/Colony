@@ -1,0 +1,458 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Colony Prototype</title>
+<style>
+:root{--bg:#f2f1ec;--panel:#fff;--fg:#1d1d1b;--mut:#6b6a63;--bd:#d6d4ca;--acc:#2b7a4b;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px);color-scheme:light}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#17181a;--panel:#222427;--fg:#e8e6df;--mut:#9a9890;--bd:#383a3e;--acc:#5fc085;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#17181a;--panel:#222427;--fg:#e8e6df;--mut:#9a9890;--bd:#383a3e;--acc:#5fc085;color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:13px/1.35 system-ui,-apple-system,Segoe UI,sans-serif}
+header,#tools{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center;padding:6px 10px;background:var(--panel);border-bottom:1px solid var(--bd)}
+button{font:inherit;color:var(--fg);background:var(--bg);border:1px solid var(--bd);border-radius:6px;padding:4px 9px;cursor:pointer}
+button.on{background:var(--acc);color:#fff;border-color:var(--acc)}
+.res b{margin-right:10px;white-space:nowrap}
+#main{display:grid;grid-template-columns:minmax(0,1fr) 290px;gap:8px;padding:8px}
+@media (max-width:760px){#main{grid-template-columns:1fr}}
+#mapwrap{position:relative}
+canvas{width:100%;height:auto;display:block;border:1px solid var(--bd);border-radius:6px;touch-action:none;image-rendering:pixelated}
+#toasts{position:absolute;left:8px;top:8px;display:flex;flex-direction:column;gap:4px;pointer-events:none}
+.toast{background:rgba(20,20,20,.85);color:#fff;padding:4px 9px;border-radius:5px;font-size:12px}
+aside{background:var(--panel);border:1px solid var(--bd);border-radius:6px;padding:8px;max-height:calc(100vh - 110px);overflow:auto}
+aside h4{margin:8px 0 4px;font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:var(--mut)}
+.col{display:flex;gap:6px;align-items:center;padding:3px 4px;border-radius:5px;cursor:pointer}
+.col.sel{background:var(--bg);outline:1px solid var(--acc)}
+.dot{width:10px;height:10px;border-radius:50%;flex:none}
+.bar{display:flex;align-items:center;gap:6px;margin:2px 0}.bar span{width:52px;color:var(--mut)}
+.bar div{flex:1;height:6px;background:var(--bg);border-radius:3px;overflow:hidden}.bar i{display:block;height:100%}
+.log{color:var(--mut);font-size:12px}.log div{padding:1px 0}
+</style>
+</head>
+<body>
+<header>
+  <div class="res" id="res"></div>
+  <div id="clock"></div>
+  <div><button data-sp="0">⏸ Pause</button> <button data-sp="1" class="on">▶ Normal</button> <button data-sp="3">⏩ Fast</button></div>
+</header>
+<div id="tools"></div>
+<div id="main">
+  <div id="mapwrap"><canvas id="cv" width="600" height="600"></canvas><div id="toasts"></div></div>
+  <aside><div id="stats"></div><h4>Colonists</h4><div id="list"></div><h4>Selected</h4><div id="sel">Click a colonist on the map.</div><h4>Event log</h4><div class="log" id="log"></div></aside>
+</div>
+<script>
+"use strict";
+/* =====================================================================
+   CONSTANTS & HELPERS
+   ===================================================================== */
+const GW = 50, TS = 12, DAY = 720;               // grid width, tile pixels, ticks per day
+const GRASS = 0, FOREST = 1, ROCK = 2, WATER = 3;
+const TCOL = ["#5f9e4a", "#2f6b34", "#80807f", "#3a74c4"];
+const NAMES = ["Ada","Bram","Cora","Dex","Elin","Finn","Gus","Hana","Ivo","Juno","Kai","Lena","Milo","Nia","Otto","Pia","Quin","Rhea","Sol","Tove"];
+const TRAITS = ["Hard Worker", "Lazy", "Fast Learner", "Optimist"];
+const rnd = (a, b) => a + Math.floor(Math.random() * (b - a + 1));
+const pick = a => a[rnd(0, a.length - 1)];
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+/* =====================================================================
+   BUILDINGS — data table + class. Add new building types here.
+   ===================================================================== */
+const BT = {
+  stockpile: { cost: { wood: 5 },            work: 30,  color: "#c9a24a", label: "S" },
+  house:     { cost: { wood: 20, stone: 10 }, work: 120, color: "#b5654a", label: "H" },
+  farm:      { cost: { wood: 10 },            work: 60,  color: "#9bc24a", label: "F" }
+};
+class Building {
+  constructor(type, x, y, built = false) {
+    Object.assign(this, { type, x, y, built, progress: 0, growth: 0, occ: null });
+    this.need = BT[type].work;
+  }
+  update() { if (this.built && this.type === "farm") this.growth = Math.min(100, this.growth + 0.1); }
+}
+
+/* =====================================================================
+   WORLD GENERATION
+   ===================================================================== */
+class World {
+  constructor() {
+    this.t = new Array(GW * GW).fill(GRASS);   // terrain
+    this.amt = new Array(GW * GW).fill(0);     // resource left on tile
+    this.desig = new Array(GW * GW).fill(null);// player orders: "chop" | "mine"
+    this.b = new Array(GW * GW).fill(null);    // building on tile
+    this.generate();
+  }
+  i(x, y) { return y * GW + x; }
+  inb(x, y) { return x >= 0 && y >= 0 && x < GW && y < GW; }
+  passable(x, y) { const t = this.t[this.i(x, y)]; return t === GRASS || t === FOREST; }
+  // smoothed noise, rank-normalised to 0..1 so thresholds are fractions of the map
+  field() {
+    let f = Array.from({ length: GW * GW }, Math.random);
+    for (let p = 0; p < 4; p++) {
+      const g = f.slice();
+      for (let y = 0; y < GW; y++) for (let x = 0; x < GW; x++) {
+        let s = 0, n = 0;
+        for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++)
+          if (this.inb(x + dx, y + dy)) { s += f[this.i(x + dx, y + dy)]; n++; }
+        g[this.i(x, y)] = s / n;
+      }
+      f = g;
+    }
+    const sorted = [...f].sort((a, b) => a - b);
+    return f.map(v => sorted.indexOf(v) / f.length);
+  }
+  generate() {
+    const w = this.field(), r = this.field(), fo = this.field();
+    for (let k = 0; k < GW * GW; k++) {
+      if (w[k] < 0.1) this.t[k] = WATER;
+      else if (r[k] > 0.88) { this.t[k] = ROCK; this.amt[k] = 5; }
+      else if (fo[k] > 0.68) { this.t[k] = FOREST; this.amt[k] = 5; }
+    }
+    // clear a safe starting area in the centre
+    for (let y = 22; y < 29; y++) for (let x = 22; x < 29; x++) { const k = this.i(x, y); this.t[k] = GRASS; this.amt[k] = 0; }
+  }
+  // Breadth-first pathfinding. Returns array of [x,y] steps (excluding start) or null.
+  path(sx, sy, goal) {
+    if (goal(sx, sy)) return [];
+    const prev = new Map([[this.i(sx, sy), null]]), q = [[sx, sy]];
+    for (let h = 0; h < q.length; h++) {
+      const [x, y] = q[h];
+      for (const [dx, dy] of [[1,0],[-1,0],[0,1],[0,-1]]) {
+        const nx = x + dx, ny = y + dy, k = this.i(nx, ny);
+        if (!this.inb(nx, ny) || prev.has(k) || !this.passable(nx, ny)) continue;
+        prev.set(k, [x, y]);
+        if (goal(nx, ny)) {
+          const out = []; let c = [nx, ny];
+          while (c && !(c[0] === sx && c[1] === sy)) { out.push(c); c = prev.get(this.i(c[0], c[1])); }
+          return out.reverse();
+        }
+        q.push([nx, ny]);
+      }
+    }
+    return null;
+  }
+}
+
+/* =====================================================================
+   COLONIST AI — needs, traits, skills, task state machine
+   Priority: eat > sleep > deliver > work (build/farm/gather) > wander
+   ===================================================================== */
+class Colonist {
+  constructor(id, x, y) {
+    Object.assign(this, { id, x, y, name: pick(NAMES), age: rnd(19, 55), health: 100, hunger: rnd(5, 25),
+      energy: rnd(70, 100), mood: 70, task: null, path: [], cd: 0, carry: null, sleeping: false,
+      inHouse: false, house: null, sick: 0, prog: 0, bad: {}, key: null });
+    this.skills = { mining: rnd(0, 5), woodcutting: rnd(0, 5), building: rnd(0, 5) };
+    this.traits = [...TRAITS].sort(() => Math.random() - 0.5).slice(0, rnd(1, 2));
+    if (this.has("Lazy") && this.has("Hard Worker")) this.traits = this.traits.filter(t => t !== "Lazy");
+    this.color = `hsl(${id * 67 % 360} 70% 55%)`;
+  }
+  has(t) { return this.traits.includes(t); }
+  rate(g, skill) {                              // work speed multiplier
+    let r = 1 + this.skills[skill] * 0.1;
+    if (this.has("Hard Worker")) r *= 1.25;
+    if (this.has("Lazy")) r *= 0.8;
+    if (g.storm > 0) r *= 0.6;
+    if (this.mood < 25) r *= 0.7;
+    this.skills[skill] = Math.min(20, this.skills[skill] + 0.004 * (this.has("Fast Learner") ? 2 : 1));
+    return r;
+  }
+  update(g) {
+    const s = this.sleeping;
+    // --- needs ---
+    this.hunger = Math.min(100, this.hunger + (s ? 0.025 : 0.05));
+    this.energy = s ? Math.min(100, this.energy + (this.inHouse ? 0.3 : 0.18)) : Math.max(0, this.energy - 0.035);
+    if (this.sick > 0) { this.sick--; this.health -= 0.015; } else if (this.health < 100) this.health += s ? 0.03 : 0.008;
+    if (this.hunger >= 100) this.health -= 0.04;
+    this.mood = clamp(65 - Math.max(0, this.hunger - 60) * 0.6 - Math.max(0, 30 - this.energy)
+      + (this.has("Optimist") ? 12 : 0) - (this.sick > 0 ? 15 : 0) - (g.storm > 0 ? 5 : 0) + (this.inHouse ? 8 : 0), 0, 100);
+    if (this.health <= 0) { g.kill(this); return; }
+    // --- sleeping ---
+    if (s) {
+      if (this.energy >= 95 || (this.energy >= 80 && !g.isNight())) { this.sleeping = false; this.inHouse = false; this.freeHouse(); }
+      return;
+    }
+    if (this.cd > 0) { this.cd--; return; }
+    if (this.task && this.task.pri > 1 && (this.hunger > 75 || this.energy < 12)) this.drop(g); // urgent needs interrupt work
+    if (!this.task) this.decide(g);
+    if (!this.task) return;
+    if (this.path.length) { const n = this.path.shift(); this.x = n[0]; this.y = n[1]; this.cd = g.storm > 0 ? 3 : 2; return; }
+    this.arrive(g);
+  }
+  freeHouse() { if (this.house) { this.house.occ = null; this.house = null; } }
+  drop(g) { if (this.key) g.claims.delete(this.key); this.key = null; this.task = null; this.path = []; this.freeHouse(); }
+  done(g) { if (this.key) g.claims.delete(this.key); this.key = null; this.task = null; }
+  // Start a task: path to (tx,ty) (or stay put if tx null). adj = stand next to target.
+  begin(g, task, tx, ty, adj = false) {
+    let p = [];
+    if (tx != null) {
+      p = g.world.path(this.x, this.y, adj ? (x, y) => Math.abs(x - tx) + Math.abs(y - ty) <= 1 : (x, y) => x === tx && y === ty);
+      if (!p) return false;
+    }
+    this.task = task; this.path = p;
+    if (task.claim) { this.key = tx + "," + ty; g.claims.set(this.key, this.id); }
+    return true;
+  }
+  decide(g) {
+    const stock = g.nearest("stockpile", this);
+    if (this.hunger > 60 && g.res.food > 0 && this.begin(g, { type: "eat", pri: 1 }, stock && stock.x, stock && stock.y)) return;
+    if (this.energy < 20 || (g.isNight() && this.energy < 65)) {
+      const h = g.freeHouse(this);
+      if (h) { h.occ = this.id; if (this.begin(g, { type: "sleep", pri: 1 }, h.x, h.y)) { this.house = h; return; } h.occ = null; }
+      this.task = { type: "sleep", pri: 1 }; this.path = []; return;
+    }
+    if (this.carry && this.begin(g, { type: "deliver", pri: 2 }, stock && stock.x, stock && stock.y)) return;
+    if (this.has("Lazy") && Math.random() < 0.2) return this.wander(g);
+    if (!this.findJob(g)) this.wander(g);
+  }
+  findJob(g) {
+    const w = g.world;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      let best = null, bs = 1e9;
+      const consider = (job, x, y, bonus) => {
+        const k = x + "," + y;
+        if (g.claims.has(k) || (this.bad[k] || 0) > g.tick) return;
+        const d = Math.abs(x - this.x) + Math.abs(y - this.y) - bonus;
+        if (d < bs) { bs = d; best = { job, x, y }; }
+      };
+      for (const b of g.buildings) {
+        if (!b.built) consider({ type: "build", pri: 3, b, claim: true }, b.x, b.y, this.skills.building * 2 + 10);
+        else if (b.type === "farm" && b.growth >= 100) consider({ type: "farm", pri: 3, b, claim: true }, b.x, b.y, 15);
+      }
+      for (let k = 0; k < GW * GW; k++) if (w.desig[k]) {
+        const mine = w.desig[k] === "mine", x = k % GW, y = (k / GW) | 0;
+        consider({ type: "gather", pri: 3, x, y, claim: true, skill: mine ? "mining" : "woodcutting", res: mine ? "stone" : "wood" },
+          x, y, this.skills[mine ? "mining" : "woodcutting"] * 2);
+      }
+      if (!best) return false;
+      if (this.begin(g, best.job, best.x, best.y, best.job.type === "gather")) return true;
+      this.bad[best.x + "," + best.y] = g.tick + 300;   // unreachable: skip for a while
+    }
+    return false;
+  }
+  wander(g) {
+    for (let i = 0; i < 5; i++) {
+      const tx = clamp(this.x + rnd(-6, 6), 0, GW - 1), ty = clamp(this.y + rnd(-6, 6), 0, GW - 1);
+      if (g.world.passable(tx, ty) && this.begin(g, { type: "wander", pri: 4 }, tx, ty)) return;
+    }
+    this.cd = 10;
+  }
+  arrive(g) {
+    const t = this.task, w = g.world;
+    switch (t.type) {
+      case "eat": if (g.res.food > 0) { g.res.food--; this.hunger = Math.max(0, this.hunger - 55); } this.done(g); break;
+      case "sleep": this.sleeping = true; this.inHouse = !!this.house; this.done(g); break;
+      case "deliver": if (this.carry) { g.res[this.carry.t] += this.carry.n; this.carry = null; } this.done(g); break;
+      case "wander": this.cd = rnd(5, 20); this.done(g); break;
+      case "build": {
+        const b = t.b;
+        if (b.built) return this.done(g);
+        b.progress += this.rate(g, "building");
+        if (b.progress >= b.need) { b.built = true; g.notify(`${this.name} finished a ${b.type}`); this.done(g); }
+        break;
+      }
+      case "farm":
+        if (t.b.growth >= 100) { t.b.growth = 0; g.res.food += 8; g.notify(`${this.name} harvested 8 food`); }
+        this.done(g); break;
+      case "gather": {
+        const k = w.i(t.x, t.y);
+        if (!w.desig[k]) return this.done(g);
+        this.prog += this.rate(g, t.skill);
+        if (this.prog >= 20) {
+          this.prog = 0; w.amt[k]--;
+          this.carry = this.carry || { t: t.res, n: 0 }; this.carry.n++;
+          if (w.amt[k] <= 0) { w.t[k] = GRASS; w.desig[k] = null; this.done(g); }
+          else if (this.carry.n >= 5) this.done(g);
+        }
+        break;
+      }
+    }
+  }
+}
+
+/* =====================================================================
+   EVENTS — data-driven; push new entries to add events
+   ===================================================================== */
+const EVENTS = [
+  { w: 3, run(g) {
+      if (g.colonists.length >= 12) return;
+      let x, y; do { x = rnd(0, GW - 1); y = Math.random() < .5 ? 0 : GW - 1; if (Math.random() < .5) [x, y] = [y, x]; } while (!g.world.passable(x, y));
+      const c = new Colonist(g.nextId++, x, y); g.colonists.push(c); g.notify(`🧍 ${c.name} joined the colony!`, true); } },
+  { w: 3, run(g) {
+      const r = pick(["wood", "stone", "food"]), n = rnd(10, 25); g.res[r] += n; g.notify(`📦 Cache found: +${n} ${r}`, true); } },
+  { w: 2, run(g) { g.storm = rnd(250, 500); g.notify("⛈ A storm rolls in. Work slows down.", true); } },
+  { w: 2, run(g) {
+      const h = g.colonists.filter(c => c.sick <= 0); if (!h.length) return;
+      const c = pick(h); c.sick = 800; g.notify(`🤒 ${c.name} caught a disease`, true); } }
+];
+
+/* =====================================================================
+   GAME STATE — owns everything, advances the simulation one tick at a time
+   ===================================================================== */
+class Game {
+  constructor() {
+    this.world = new World();
+    this.tick = 0; this.speed = 1; this.storm = 0; this.nextId = 1;
+    this.res = { wood: 30, stone: 10, food: 20 };
+    this.colonists = []; this.buildings = []; this.claims = new Map(); this.logs = [];
+    this.selected = null; this.tool = "select"; this.dead = 0;
+    this.systems = [];                                  // future: combat, animals, research, power, temperature, trading...
+    this.nextEvent = rnd(900, 1500);
+    this.buildings.push(new Building("stockpile", 25, 25, true));
+    this.world.b[this.world.i(25, 25)] = this.buildings[0];
+    for (let i = 0; i < 3; i++) this.colonists.push(new Colonist(this.nextId++, 23 + i * 2, 23));
+    this.onNotify = null;
+  }
+  hour() { return ((this.tick / DAY) * 24 + 6) % 24; }   // game starts at 06:00
+  isNight() { const h = this.hour(); return h >= 21 || h < 5; }
+  notify(msg, big) { this.logs.unshift(`D${Math.floor(this.tick / DAY) + 1} ${msg}`); this.logs.length = Math.min(this.logs.length, 8); if (this.onNotify) this.onNotify(msg); }
+  nearest(type, c) {
+    let best = null, bd = 1e9;
+    for (const b of this.buildings) if (b.type === type && b.built) { const d = Math.abs(b.x - c.x) + Math.abs(b.y - c.y); if (d < bd) { bd = d; best = b; } }
+    return best;
+  }
+  freeHouse(c) { return this.buildings.filter(b => b.type === "house" && b.built && b.occ == null)
+    .sort((a, b) => Math.abs(a.x - c.x) + Math.abs(a.y - c.y) - Math.abs(b.x - c.x) - Math.abs(b.y - c.y))[0]; }
+  kill(c) {
+    c.drop(this); this.colonists = this.colonists.filter(o => o !== c); this.dead++;
+    if (this.selected === c) this.selected = null; this.notify(`💀 ${c.name} has died`, true);
+  }
+  place(type, x, y) {
+    const w = this.world, k = w.i(x, y);
+    if (w.t[k] !== GRASS || w.b[k] || w.desig[k]) return;
+    const cost = BT[type].cost;
+    if (Object.keys(cost).some(r => this.res[r] < cost[r])) return this.notify("Not enough resources");
+    for (const r in cost) this.res[r] -= cost[r];
+    const b = new Building(type, x, y); this.buildings.push(b); w.b[k] = b;
+  }
+  cancel(x, y) {
+    const w = this.world, k = w.i(x, y), b = w.b[k];
+    w.desig[k] = null;
+    if (b && !b.built) {                      // refund unbuilt sites
+      for (const r in BT[b.type].cost) this.res[r] += BT[b.type].cost[r];
+      this.buildings = this.buildings.filter(o => o !== b); w.b[k] = null;
+      for (const c of this.colonists) if (c.task && c.task.b === b) c.drop(this);
+    }
+  }
+  order(x, y) {                               // apply the current tool to a tile
+    const w = this.world, k = w.i(x, y), t = this.tool;
+    if (t === "chop" && w.t[k] === FOREST) w.desig[k] = "chop";
+    else if (t === "mine" && w.t[k] === ROCK) w.desig[k] = "mine";
+    else if (t === "cancel") this.cancel(x, y);
+    else if (BT[t]) this.place(t, x, y);
+  }
+  step() {
+    this.tick++;
+    if (this.storm > 0) this.storm--;
+    for (const b of this.buildings) b.update();
+    for (const c of [...this.colonists]) c.update(this);
+    for (const s of this.systems) s.update(this);
+    if (this.tick >= this.nextEvent) {
+      this.nextEvent = this.tick + rnd(900, 1800);   // roughly every 2-4 minutes at normal speed
+      const total = EVENTS.reduce((a, e) => a + e.w, 0); let r = Math.random() * total;
+      for (const e of EVENTS) { if ((r -= e.w) < 0) { e.run(this); break; } }
+    }
+  }
+}
+
+/* =====================================================================
+   RENDERING — canvas only, no game logic
+   ===================================================================== */
+class Renderer {
+  constructor(cv, g) { this.cv = cv; this.ctx = cv.getContext("2d"); this.g = g; }
+  draw() {
+    const g = this.g, w = g.world, c = this.ctx;
+    for (let y = 0; y < GW; y++) for (let x = 0; x < GW; x++) {
+      const k = w.i(x, y), t = w.t[k];
+      c.fillStyle = TCOL[t]; c.fillRect(x * TS, y * TS, TS, TS);
+      if (t === FOREST) { c.fillStyle = "#1f4d25"; c.beginPath(); c.arc(x * TS + 6, y * TS + 6, 4.5, 0, 7); c.fill(); }
+      if (t === ROCK) { c.fillStyle = "#a3a3a2"; c.fillRect(x * TS + 2, y * TS + 2, 5, 5); }
+      if (w.desig[k]) { c.strokeStyle = w.desig[k] === "mine" ? "#ffd24a" : "#ff6a4a"; c.lineWidth = 2; c.strokeRect(x * TS + 1, y * TS + 1, TS - 2, TS - 2); }
+    }
+    for (const b of g.buildings) {
+      const d = BT[b.type]; c.globalAlpha = b.built ? 1 : 0.45;
+      c.fillStyle = b.type === "farm" && b.built ? `hsl(${50 + b.growth * 0.7} 55% 45%)` : d.color;
+      c.fillRect(b.x * TS + 1, b.y * TS + 1, TS - 2, TS - 2); c.globalAlpha = 1;
+      c.fillStyle = "#222"; c.font = "bold 9px sans-serif"; c.fillText(d.label, b.x * TS + 3.5, b.y * TS + 9.5);
+      if (!b.built && b.progress > 0) { c.fillStyle = "#fff"; c.fillRect(b.x * TS, b.y * TS + TS - 2, TS * b.progress / b.need, 2); }
+    }
+    for (const o of g.colonists) {
+      c.fillStyle = o.color; c.beginPath(); c.arc(o.x * TS + 6, o.y * TS + 6, 4.5, 0, 7); c.fill();
+      c.strokeStyle = o === g.selected ? "#fff" : "#000"; c.lineWidth = o === g.selected ? 2 : 1; c.stroke();
+      if (o.sleeping) { c.fillStyle = "#fff"; c.font = "bold 9px sans-serif"; c.fillText("z", o.x * TS + 8, o.y * TS + 4); }
+      if (o.sick > 0) { c.fillStyle = "#7f7"; c.fillRect(o.x * TS + 9, o.y * TS, 3, 3); }
+      if (o.carry) { c.fillStyle = "#ffe08a"; c.fillRect(o.x * TS + 1, o.y * TS, 3, 3); }
+    }
+    const h = g.hour();                              // day/night tint
+    const dark = h >= 21 || h < 5 ? 0.55 : h >= 19 ? 0.3 : h < 7 ? 0.25 : 0;
+    if (dark) { c.fillStyle = `rgba(10,15,50,${dark})`; c.fillRect(0, 0, GW * TS, GW * TS); }
+    if (g.storm > 0) { c.fillStyle = "rgba(60,70,90,.3)"; c.fillRect(0, 0, GW * TS, GW * TS);
+      c.strokeStyle = "rgba(200,220,255,.5)"; c.lineWidth = 1; c.beginPath();
+      for (let i = 0; i < 60; i++) { const x = Math.random() * 600, y = Math.random() * 600; c.moveTo(x, y); c.lineTo(x - 3, y + 8); } c.stroke(); }
+  }
+}
+
+/* =====================================================================
+   UI — DOM panels, tools, input. Reads state, never changes sim rules.
+   ===================================================================== */
+class UI {
+  constructor(g) {
+    this.g = g; const $ = id => document.getElementById(id); this.$ = $;
+    const tools = [["select","🖱 Select"],["chop","🪓 Chop"],["mine","⛏ Mine"],["stockpile","📦 Stockpile"],["house","🏠 House"],["farm","🌾 Farm"],["cancel","✖ Cancel"]];
+    $("tools").innerHTML = tools.map(([k, l]) => `<button data-tool="${k}" class="${k === "select" ? "on" : ""}">${l}${BT[k] ? " <small>(" + Object.entries(BT[k].cost).map(([r, n]) => n + r[0]).join(" ") + ")</small>" : ""}</button>`).join("");
+    document.addEventListener("click", e => {
+      const b = e.target.closest("button"), row = e.target.closest(".col");
+      if (b && b.dataset.tool) { g.tool = b.dataset.tool; document.querySelectorAll("[data-tool]").forEach(x => x.classList.toggle("on", x === b)); }
+      if (b && b.dataset.sp != null) this.setSpeed(+b.dataset.sp);
+      if (row) g.selected = g.colonists.find(c => c.id === +row.dataset.id) || null;
+    });
+    document.addEventListener("keydown", e => { if (e.key === " ") { e.preventDefault(); this.setSpeed(g.speed ? 0 : 1); } if (e.key === "1") this.setSpeed(1); if (e.key === "2") this.setSpeed(3); });
+    // map input: click selects colonists, drag paints orders
+    const cv = $("cv"); let down = false;
+    const tile = e => { const r = cv.getBoundingClientRect(); return [Math.floor((e.clientX - r.left) / r.width * GW), Math.floor((e.clientY - r.top) / r.height * GW)]; };
+    const act = e => { const [x, y] = tile(e); if (!g.world.inb(x, y)) return;
+      if (g.tool === "select") g.selected = g.colonists.find(c => Math.abs(c.x - x) <= 1 && Math.abs(c.y - y) <= 1) || g.selected;
+      else g.order(x, y); };
+    cv.addEventListener("pointerdown", e => { down = true; act(e); });
+    cv.addEventListener("pointermove", e => { if (down && g.tool !== "select") act(e); });
+    addEventListener("pointerup", () => down = false);
+    g.onNotify = msg => { const d = document.createElement("div"); d.className = "toast"; d.textContent = msg; $("toasts").appendChild(d); setTimeout(() => d.remove(), 5000); };
+  }
+  setSpeed(s) { this.g.speed = s; document.querySelectorAll("[data-sp]").forEach(b => b.classList.toggle("on", +b.dataset.sp === s)); }
+  bar(l, v, col) { return `<div class="bar"><span>${l}</span><div><i style="width:${clamp(v, 0, 100)}%;background:${col}"></i></div></div>`; }
+  refresh() {
+    const g = this.g, $ = this.$, r = g.res, h = g.hour(), hh = Math.floor(h), mm = Math.floor((h % 1) * 60);
+    $("res").innerHTML = `<b>🪵 ${r.wood}</b><b>🪨 ${r.stone}</b><b>🍖 ${r.food}</b>`;
+    $("clock").textContent = `Day ${Math.floor(g.tick / DAY) + 1} · ${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")} ${g.isNight() ? "🌙" : "☀️"}${g.storm > 0 ? " ⛈" : ""}`;
+    const n = g.colonists.length, mood = n ? Math.round(g.colonists.reduce((a, c) => a + c.mood, 0) / n) : 0;
+    $("stats").innerHTML = n ? `Population <b>${n}</b> · Avg mood <b>${mood}</b><br>Buildings <b>${g.buildings.filter(b => b.built).length}</b> built, <b>${g.buildings.filter(b => !b.built).length}</b> planned<br>Weather <b>${g.storm > 0 ? "Storm" : "Clear"}</b>`
+      : "<b>The colony has fallen.</b> Reload to try again.";
+    $("list").innerHTML = g.colonists.map(c => `<div class="col ${c === g.selected ? "sel" : ""}" data-id="${c.id}"><span class="dot" style="background:${c.color}"></span>${c.name}<span style="margin-left:auto;color:var(--mut)">${this.act(c)}</span></div>`).join("");
+    const s = g.selected;
+    $("sel").innerHTML = s && g.colonists.includes(s) ? `<b>${s.name}</b>, age ${s.age}<br><span class="log">${s.traits.join(", ")}</span>`
+      + this.bar("Health", s.health, "#d55") + this.bar("Hunger", s.hunger, "#d9a13b") + this.bar("Energy", s.energy, "#4a8fd9") + this.bar("Mood", s.mood, "#9a6ad9")
+      + `<div class="log">Mining ${s.skills.mining.toFixed(1)} · Wood ${s.skills.woodcutting.toFixed(1)} · Build ${s.skills.building.toFixed(1)}<br>Doing: ${this.act(s)}${s.carry ? " (carrying " + s.carry.n + " " + s.carry.t + ")" : ""}${s.sick > 0 ? "<br>Sick" : ""}</div>` : "Click a colonist on the map.";
+    $("log").innerHTML = g.logs.map(l => `<div>${l}</div>`).join("");
+  }
+  act(c) { return c.sleeping ? "sleeping" : c.task ? { eat: "eating", sleep: "resting", deliver: "hauling", wander: "wandering", build: "building", farm: "harvesting", gather: "gathering" }[c.task.type] : "idle"; }
+}
+
+/* =====================================================================
+   MAIN LOOP — fixed-timestep simulation, free-running render
+   ===================================================================== */
+const game = new Game(), renderer = new Renderer(document.getElementById("cv"), game), ui = new UI(game);
+let last = performance.now(), acc = 0, frame = 0;
+function loop(now) {
+  acc += Math.min(now - last, 250); last = now;
+  const step = 1000 / 8;                              // 8 ticks/s at Normal; Fast = 3x
+  while (game.speed && acc >= step / game.speed) { acc -= step / game.speed; game.step(); }
+  if (!game.speed) acc = 0;
+  renderer.draw();
+  if (frame++ % 6 === 0) ui.refresh();
+  requestAnimationFrame(loop);
+}
+game.notify("Colony founded. Use Chop, Mine and build tools; colonists do the rest.");
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
